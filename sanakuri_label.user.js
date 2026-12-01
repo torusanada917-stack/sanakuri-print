@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         さなくり 診察券ラベル印刷
 // @namespace    sanakuri
-// @version      0.1
+// @version      0.2
 // @description  患者番号と氏名のラベルを、テプラ（SR5900P）からそのまま印刷する。テプラ クリエイターの「WebAPI用通信モジュール」を使う（Alt+Shift+L で入力画面）
 // @match        https://digikar.jp/*
 // @homepageURL  https://github.com/torusanada917-stack/sanakuri-print
-// @updateURL    https://raw.githubusercontent.com/torusanada917-stack/sanakuri-print/main/sanakuri_label.user.js
-// @downloadURL  https://raw.githubusercontent.com/torusanada917-stack/sanakuri-print/main/sanakuri_label.user.js
+// @updateURL    https://raw.githubusercontent.com/torusanada917-stack/sanakuri-print/label-print/sanakuri_label.user.js
+// @downloadURL  https://raw.githubusercontent.com/torusanada917-stack/sanakuri-print/label-print/sanakuri_label.user.js
 // @run-at       document-idle
 // @noframes
 // @grant        GM_xmlhttpRequest
@@ -30,11 +30,12 @@
     GAP_EM: 0.5,                   // 患者番号と氏名のあいだ（文字の大きさに対する比）
     FONT_FAMILY: '"BIZ UDGothic","BIZ UDゴシック","Yu Gothic","游ゴシック","Meiryo","メイリオ","Noto Sans CJK JP",sans-serif',
     FONT_WEIGHT: 'bold',
+    THRESHOLD: 128,                // 白黒に分ける境目（0〜255）。大きくすると文字が太く、小さくすると細くなる
     HOTKEY: { alt: true, shift: true, code: 'KeyL' },   // 入力画面を開くキー
   };
   // =====================================
 
-  const VERSION = '0.1';
+  const VERSION = '0.2';
   if (window.__sanakuriLabelVersion) return;
   window.__sanakuriLabelVersion = VERSION;
 
@@ -123,7 +124,7 @@
   // ---------------------------------------------------------------------------
   // テプラの状態
   // ---------------------------------------------------------------------------
-  const cache = { printer: null, dpi: {}, margin: {} };
+  const cache = { printer: null, info: {}, margin: {} };
 
   async function listPrinters() {
     const r = await api('GET', '/api/printer');
@@ -160,29 +161,42 @@
     return STATUS_ERRORS[c] || ('テプラ本体のエラーです（コード 0x' + c.toString(16) + '）');
   }
 
-  // 印刷できる高さ・解像度。取れなければ標準的な値で代用する（stretchImage でテープ幅に合わせて印刷される）
-  async function getGeometry(name, tapeID) {
-    const tapeMm = TAPES[tapeID];
-    if (!tapeMm) throw new LabelError('入っているテープの種類に対応していません', '4〜36mm幅の通常のテープを入れてください（tapeID=' + tapeID + '）');
-    if (!(name in cache.dpi)) {
-      try { const r = await api('GET', '/api/printer/info/' + enc(name)); cache.dpi[name] = (r.json && r.json.dpi) || 360; }
-      catch (e) { if (e.kind === 'connect') throw e; cache.dpi[name] = 360; }
+  // プリンターの情報（解像度と、テープごとの幅・余白）。1回取れば使い回す
+  async function getInfo(name) {
+    if (!(name in cache.info)) {
+      let dpi = 360; const tapes = {};
+      try {
+        const j = (await api('GET', '/api/printer/info/' + enc(name))).json || {};
+        if (j.dpi > 0) dpi = j.dpi;
+        for (const t of (Array.isArray(j.tapeList) ? j.tapeList : [])) { if (t && t.tapeID != null) tapes[t.tapeID] = t; }
+      } catch (e) { if (e.kind === 'connect') throw e; }
+      cache.info[name] = { dpi, tapes };
     }
+    return cache.info[name];
+  }
+
+  // 印刷できる高さ（点の数）を求める。絵をこの高さぴったりで作ると、印刷時に拡大縮小がかからない
+  async function getGeometry(name, tapeID) {
+    const info = await getInfo(name);
+    const t = info.tapes[tapeID];
+    const tapeMm = TAPES[tapeID] || ((t && t.normal !== false && !t.cutLabel && t.width > 0) ? t.width / 10 : 0);
+    if (!tapeMm) throw new LabelError('入っているテープの種類に対応していません', '4〜36mm幅の通常のテープを入れてください（tapeID=' + tapeID + '）');
     const key = name + '|' + tapeID;
     if (!(key in cache.margin)) {
       try {
-        const r = await api('POST', '/api/printer/getmargin/' + enc(name), { tapeID, templateFile: null });
-        const j = r.json || {};
+        const j = (await api('POST', '/api/printer/getmargin/' + enc(name), { tapeID, templateFile: null })).json || {};
         cache.margin[key] = (j.top != null && j.bottom != null) ? { top: j.top, bottom: j.bottom } : null;
       } catch (e) { if (e.kind === 'connect') throw e; cache.margin[key] = null; }
     }
     const m = cache.margin[key];
-    let printableMm = m ? (tapeMm - (m.top + m.bottom) / 10) : tapeMm * 0.75;
-    if (!(printableMm > 1 && printableMm <= tapeMm)) printableMm = tapeMm * 0.75;
-    return { dpi: cache.dpi[name], tapeMm, printableMm };
+    let printableMm = m ? (tapeMm - (m.top + m.bottom) / 10)
+      : (t && t.marginL != null && t.marginR != null) ? (tapeMm - (t.marginL + t.marginR) / 10)
+      : tapeMm * 0.85;
+    if (!(printableMm > 1 && printableMm <= tapeMm)) printableMm = tapeMm * 0.85;
+    return { dpi: info.dpi, tapeMm, printableMm };
   }
 
-  const DEFAULT_GEO = { dpi: 360, tapeMm: 12, printableMm: 9 };
+  const DEFAULT_GEO = { dpi: 360, tapeMm: 12, printableMm: 10.2 };
 
   // ---------------------------------------------------------------------------
   // ラベルの絵を作る（1行：患者番号 ＋ 氏名）
@@ -192,9 +206,20 @@
   }
   function normalizeName(s) { return String(s || '').replace(/[\s　]+/g, ' ').trim(); }
 
+  // 白と黒だけにする。ふちの灰色が残っていると、印刷時に網点にされて文字のふちがギザギザになる
+  function binarize(ctx, w, h) {
+    const img = ctx.getImageData(0, 0, w, h), d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const lum = d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
+      const v = lum < CFG.THRESHOLD ? 0 : 255;
+      d[i] = d[i + 1] = d[i + 2] = v; d[i + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+
   function renderLabel(id, name, geo) {
     const dpmm = geo.dpi / 25.4;
-    const H = Math.max(24, Math.round(geo.printableMm * dpmm));
+    const H = Math.max(24, Math.round(geo.printableMm * dpmm / 4) * 4);   // 印刷できる点の数（4の倍数。9mm=108、12mm=144）
     let fs = Math.max(10, Math.round(H * CFG.TEXT_HEIGHT_RATIO));
     const marginMm = CFG.MARGIN_01MM / 10;
     const padOf = (size) => Math.max(2, Math.round(size * 0.06));   // 文字の左右に少しだけ空ける
@@ -232,6 +257,7 @@
     if (id) { ctx.font = fontOf(Math.round(fs * CFG.ID_SCALE)); ctx.fillText(id, 0, y); }
     if (name) { ctx.font = fontOf(fs); ctx.fillText(name, m.wId + m.gap, y); }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
+    binarize(ctx, canvas.width, canvas.height);
     return { canvas, lengthMm: canvas.width / dpmm + 2 * marginMm, squeezed: sx < 0.999, fontPx: fs };
   }
 
@@ -489,8 +515,16 @@
       await tryGet('online ' + n, 'GET', '/api/printer/onlinestatus/' + enc(n));
       await tryGet('status ' + n, 'GET', '/api/printer/lwstatus/' + enc(n));
       await tryGet('info ' + n, 'GET', '/api/printer/info/' + enc(n));
+      const inf = out['info ' + n], cur = out['status ' + n];
+      if (inf && Array.isArray(inf.tapeList)) inf.tapeList = inf.tapeList.filter((t) => cur && t.tapeID === cur.tapeID);
       const st = out['status ' + n];
-      if (st && st.tapeID) await tryGet('margin ' + n, 'POST', '/api/printer/getmargin/' + enc(n), { tapeID: st.tapeID, templateFile: null });
+      if (st && st.tapeID) {
+        await tryGet('margin ' + n, 'POST', '/api/printer/getmargin/' + enc(n), { tapeID: st.tapeID, templateFile: null });
+        try {
+          const geo = await getGeometry(n, st.tapeID), r = renderLabel('12345', 'テスト', geo);
+          out['label ' + n] = { tapeMm: geo.tapeMm, printableMm: geo.printableMm, dpi: geo.dpi, imagePx: r.canvas.width + 'x' + r.canvas.height, fontPx: r.fontPx };
+        } catch (e) { out['label ' + n] = { error: String((e && e.message) || e) }; }
+      }
     }
     ta.value = JSON.stringify(out, null, 2);
   }
