@@ -8,6 +8,7 @@
 | [`sanakuri_kaikei.user.js`](sanakuri_kaikei.user.js) | デジカル会計画面：「🖨 保存して印刷 (F9)」「保存のみ」ボタン（Tampermonkey） |
 | [`sanakuri_digisma.user.js`](sanakuri_digisma.user.js) | デジスマ：「🖨 予約して印刷」、チェックイン履歴の各行 🖨、「🖨 予約票を無音印刷」（Tampermonkey） |
 | [`watcher/`](watcher/) | 常駐の印刷係（`C:\sanakuri` の中身）。`VERSION.txt` と `manifest.txt` で自動更新 |
+| [`sanakuri_label.user.js`](sanakuri_label.user.js) | 診察券ラベル：患者番号と氏名のラベルをテプラ（SR5900P）から印刷（Tampermonkey・試験中）。watcher は使わない |
 
 ## 新しいPCへの導入（約10分）
 
@@ -27,6 +28,19 @@
 
 ### PowerShell が制限されている PC（受付PC）
 受付PCは一般権限では PowerShell が禁止（業者の初期設定）ですが「管理者として実行」なら動きます。setup は管理者で実行されると常駐を **タスク スケジューラ（ログオン時・最上位の特権）** に登録するので、禁止設定を変えずに動きます。制限のない PC（診察室PC）では従来どおりスタートアップ登録です。`.bat` 類は PowerShell を使わない作りにしてあります。
+
+## 診察券ラベル印刷（テプラ SR5900P）— 試験中
+
+患者番号と氏名を 1 行に並べたラベルを、テプラからそのまま印刷します。ひな形ファイルは使わず、スクリプトがラベルの絵を作って、
+各PCの中で動いているキングジムの「WebAPI用通信モジュール」（`http://127.0.0.1:29108`）に渡します。**watcher は関係しません。**
+
+- **各PCに必要なもの**：[テプラ クリエイター](https://www.kingjim.co.jp/sp/tepra_creator/)のセットアップで、プリンタドライバ（SR5900P・有線LAN）と **「WebAPI用通信モジュール」** を入れる
+- **テプラ本体**：有線LAN、固定IP `192.168.110.52`（マスク `255.255.255.0`、ゲートウェイ `192.168.110.1`）。2台目以降のPCはドライバのインストールで「LAN設定をしない」→ 見つからなければ「IP指定で再検索」に `192.168.110.52`
+- **スクリプトの導入**：`https://raw.githubusercontent.com/torusanada917-stack/sanakuri-print/main/sanakuri_label.user.js` を開いて「インストール」→ デジカルで F5
+- **使い方**：デジカルの画面で **Alt+Shift+L**（または Tampermonkey のメニュー「🖨 診察券ラベルを印刷…」）→ 患者番号と氏名を確認 → Enter。
+  画面上で「15234 真田 徹」のように文字を選択してから開くと、番号と氏名が入った状態で開きます
+- **テープ**：入っているテープの幅（4〜36mm）に自動で合わせます。長い名前は全長 70mm に収まるよう横に詰めます
+- **うまく出ないとき**：Tampermonkey のメニュー「診察券ラベル：接続の診断」→「コピー」した内容を Claude に渡す
 
 ## 自動更新のしくみ
 

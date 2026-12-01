@@ -1,0 +1,515 @@
+// ==UserScript==
+// @name         さなくり 診察券ラベル印刷
+// @namespace    sanakuri
+// @version      0.1
+// @description  患者番号と氏名のラベルを、テプラ（SR5900P）からそのまま印刷する。テプラ クリエイターの「WebAPI用通信モジュール」を使う（Alt+Shift+L で入力画面）
+// @match        https://digikar.jp/*
+// @homepageURL  https://github.com/torusanada917-stack/sanakuri-print
+// @updateURL    https://raw.githubusercontent.com/torusanada917-stack/sanakuri-print/main/sanakuri_label.user.js
+// @downloadURL  https://raw.githubusercontent.com/torusanada917-stack/sanakuri-print/main/sanakuri_label.user.js
+// @run-at       document-idle
+// @noframes
+// @grant        GM_xmlhttpRequest
+// @grant        GM_registerMenuCommand
+// @connect      127.0.0.1
+// @connect      localhost
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ===== 設定（変えるのはここだけ）=====
+  const CFG = {
+    // テプラ クリエイターの「WebAPI用通信モジュール」（各PCの中で動いている印刷係）
+    API_BASES: ['http://127.0.0.1:29108', 'http://localhost:29108'],
+    PRINTER_HINT: 'SR5900P',       // 使うテプラの機種名（プリンター名に含まれる文字）
+    MARGIN_01MM: 30,               // ラベル左右の余白（0.1mm単位。30 = 3mm）
+    MAX_LABEL_MM: 70,              // ラベル全長の上限（診察券の幅 約86mm に収める）。長い名前は横に詰める
+    TEXT_HEIGHT_RATIO: 0.78,       // 印刷できる高さに対する文字の大きさ
+    ID_SCALE: 1.0,                 // 患者番号の文字の大きさ（氏名に対する比）
+    GAP_EM: 0.5,                   // 患者番号と氏名のあいだ（文字の大きさに対する比）
+    FONT_FAMILY: '"BIZ UDGothic","BIZ UDゴシック","Yu Gothic","游ゴシック","Meiryo","メイリオ","Noto Sans CJK JP",sans-serif',
+    FONT_WEIGHT: 'bold',
+    HOTKEY: { alt: true, shift: true, code: 'KeyL' },   // 入力画面を開くキー
+  };
+  // =====================================
+
+  const VERSION = '0.1';
+  if (window.__sanakuriLabelVersion) return;
+  window.__sanakuriLabelVersion = VERSION;
+
+  // テープの種類（WebAPI の tapeID → 幅mm）
+  const TAPES = { 274: 4, 259: 6, 260: 9, 261: 12, 262: 18, 263: 24, 264: 36 };
+  // 本体のエラー（WebAPI の statusError → 画面に出す言葉）
+  const STATUS_ERRORS = {
+    0x01: 'カッターのエラーです',
+    0x06: 'テープカートリッジが入っていません',
+    0x15: '印刷ヘッドが熱くなっています。少し待ってください',
+    0x20: 'テプラ本体側で印刷が中止されました',
+    0x21: 'テプラのフタが開いています',
+    0x22: '電源の電圧が下がっています',
+    0x23: '電源が切られたため中止されました',
+    0x24: 'テープが排出できません',
+    0x30: 'テープ送りのエラーです',
+    0x40: 'インクリボンがたるんでいます。カートリッジを入れ直してください',
+    0x41: 'インクリボンが足りません',
+    0x42: 'テープがなくなりました。カートリッジを交換してください',
+    0x43: 'カットラベルのエラーです',
+    0x44: '本体の温度エラーです',
+    0xfffffffb: 'テプラ本体が更新中です',
+    0xfffffffc: 'テプラ本体がほかの印刷で使用中です',
+  };
+
+  class LabelError extends Error {
+    constructor(message, detail) { super(message); this.name = 'LabelError'; this.detail = detail || ''; }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 通信（このPCの WebAPI用通信モジュール と話す）
+  // ---------------------------------------------------------------------------
+  let apiBase = null;
+
+  function rawRequest(base, method, path, body, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const fail = (kind, extra) => { const e = new Error(kind); e.kind = kind; Object.assign(e, extra || {}); reject(e); };
+      try {
+        GM_xmlhttpRequest({
+          method,
+          url: base + path,
+          headers: body ? { 'Content-Type': 'application/json' } : {},
+          data: body ? JSON.stringify(body) : undefined,
+          timeout: timeoutMs || 8000,
+          onload: (r) => {
+            const text = r.responseText || '';
+            let json = null;
+            try { json = text ? JSON.parse(text) : null; } catch (e) { /* JSON でない応答 */ }
+            if (r.status >= 200 && r.status < 300) resolve({ status: r.status, text, json });
+            else fail('http', { status: r.status, text, json });
+          },
+          onerror: () => fail('connect'),
+          ontimeout: () => fail('timeout'),
+          onabort: () => fail('connect'),
+        });
+      } catch (e) { fail('connect', { cause: e }); }
+    });
+  }
+
+  async function api(method, path, body, timeoutMs) {
+    const bases = apiBase ? [apiBase] : CFG.API_BASES;
+    let lastErr = null;
+    for (const b of bases) {
+      try { const r = await rawRequest(b, method, path, body, timeoutMs); apiBase = b; return r; }
+      catch (e) { lastErr = e; if (e.kind !== 'connect') throw e; }
+    }
+    throw lastErr;
+  }
+
+  function explain(e) {
+    if (e instanceof LabelError) return e;
+    if (e && e.kind === 'connect') {
+      return new LabelError('このPCでテプラの印刷係（WebAPI用通信モジュール）が動いていません',
+        'テプラ クリエイターのインストールで「WebAPI用通信モジュール」にチェックを入れてください');
+    }
+    if (e && e.kind === 'timeout') return new LabelError('テプラの印刷係から返事がありません', 'テプラの電源とLANケーブルを確認してください');
+    if (e && e.kind === 'http') {
+      const code = e.json && (e.json.errorCode != null ? e.json.errorCode : e.json.errcode);
+      return new LabelError('テプラの印刷係がエラーを返しました（' + e.status + (code != null ? ' / コード ' + code : '') + '）', (e.text || '').slice(0, 300));
+    }
+    return new LabelError('予期しないエラーです', String((e && e.message) || e));
+  }
+
+  const enc = encodeURIComponent;
+
+  // ---------------------------------------------------------------------------
+  // テプラの状態
+  // ---------------------------------------------------------------------------
+  const cache = { printer: null, dpi: {}, margin: {} };
+
+  async function listPrinters() {
+    const r = await api('GET', '/api/printer');
+    const arr = Array.isArray(r.json) ? r.json : [];
+    return arr.map((x) => (typeof x === 'string' ? x : (x && (x.printerName || x.name)))).filter(Boolean);
+  }
+
+  async function isOnline(name) {
+    try { const r = await api('GET', '/api/printer/onlinestatus/' + enc(name)); return !!(r.json && r.json.online); }
+    catch (e) { if (e.kind === 'connect') throw e; return false; }
+  }
+
+  // 使うテプラを決める：機種名が合うもののうち、LAN接続（-NW）を優先し、電源が入っているもの
+  async function findPrinter() {
+    if (cache.printer && await isOnline(cache.printer)) return cache.printer;
+    cache.printer = null;
+    const names = await listPrinters();
+    if (!names.length) throw new LabelError('このPCにテプラのプリンターが登録されていません', 'テプラ クリエイターのセットアップでプリンタドライバを入れてください');
+    const hint = CFG.PRINTER_HINT.toUpperCase();
+    const cands = names.filter((n) => n.toUpperCase().includes(hint));
+    const ordered = (cands.length ? cands : names).slice().sort((a, b) => (/-NW/i.test(b) ? 1 : 0) - (/-NW/i.test(a) ? 1 : 0));
+    for (const n of ordered) { if (await isOnline(n)) { cache.printer = n; return n; } }
+    throw new LabelError('テプラにつながりません', 'テプラの電源とLANケーブルを確認してください（登録済み: ' + ordered.join(' / ') + '）');
+  }
+
+  async function getStatus(name) {
+    const r = await api('GET', '/api/printer/lwstatus/' + enc(name));
+    const j = r.json || {};
+    return { tapeID: j.tapeID, tapeKind: j.tapeKind, error: (j.error >>> 0), status: j.status, raw: j };
+  }
+
+  function statusMessage(code) {
+    const c = code >>> 0;
+    return STATUS_ERRORS[c] || ('テプラ本体のエラーです（コード 0x' + c.toString(16) + '）');
+  }
+
+  // 印刷できる高さ・解像度。取れなければ標準的な値で代用する（stretchImage でテープ幅に合わせて印刷される）
+  async function getGeometry(name, tapeID) {
+    const tapeMm = TAPES[tapeID];
+    if (!tapeMm) throw new LabelError('入っているテープの種類に対応していません', '4〜36mm幅の通常のテープを入れてください（tapeID=' + tapeID + '）');
+    if (!(name in cache.dpi)) {
+      try { const r = await api('GET', '/api/printer/info/' + enc(name)); cache.dpi[name] = (r.json && r.json.dpi) || 360; }
+      catch (e) { if (e.kind === 'connect') throw e; cache.dpi[name] = 360; }
+    }
+    const key = name + '|' + tapeID;
+    if (!(key in cache.margin)) {
+      try {
+        const r = await api('POST', '/api/printer/getmargin/' + enc(name), { tapeID, templateFile: null });
+        const j = r.json || {};
+        cache.margin[key] = (j.top != null && j.bottom != null) ? { top: j.top, bottom: j.bottom } : null;
+      } catch (e) { if (e.kind === 'connect') throw e; cache.margin[key] = null; }
+    }
+    const m = cache.margin[key];
+    let printableMm = m ? (tapeMm - (m.top + m.bottom) / 10) : tapeMm * 0.75;
+    if (!(printableMm > 1 && printableMm <= tapeMm)) printableMm = tapeMm * 0.75;
+    return { dpi: cache.dpi[name], tapeMm, printableMm };
+  }
+
+  const DEFAULT_GEO = { dpi: 360, tapeMm: 12, printableMm: 9 };
+
+  // ---------------------------------------------------------------------------
+  // ラベルの絵を作る（1行：患者番号 ＋ 氏名）
+  // ---------------------------------------------------------------------------
+  function normalizeId(s) {
+    return String(s || '').replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/\s+/g, '').trim();
+  }
+  function normalizeName(s) { return String(s || '').replace(/[\s　]+/g, ' ').trim(); }
+
+  function renderLabel(id, name, geo) {
+    const dpmm = geo.dpi / 25.4;
+    const H = Math.max(24, Math.round(geo.printableMm * dpmm));
+    let fs = Math.max(10, Math.round(H * CFG.TEXT_HEIGHT_RATIO));
+    const marginMm = CFG.MARGIN_01MM / 10;
+    const padOf = (size) => Math.max(2, Math.round(size * 0.06));   // 文字の左右に少しだけ空ける
+    const maxW = Math.max(40, Math.floor((CFG.MAX_LABEL_MM - 2 * marginMm) * dpmm) - 2 * padOf(fs));
+
+    const canvas = document.createElement('canvas');
+    let ctx = canvas.getContext('2d');
+    const fontOf = (size) => CFG.FONT_WEIGHT + ' ' + size + 'px ' + CFG.FONT_FAMILY;
+    const measure = (size) => {
+      ctx.font = fontOf(Math.round(size * CFG.ID_SCALE)); const wId = id ? ctx.measureText(id).width : 0;
+      ctx.font = fontOf(size); const wName = name ? ctx.measureText(name).width : 0;
+      const gap = (id && name) ? size * CFG.GAP_EM : 0;
+      return { wId, wName, gap, total: wId + gap + wName };
+    };
+    let m = measure(fs);
+    let sx = Math.min(1, maxW / Math.max(1, m.total));
+    if (sx < 0.6) {                       // 横に詰めすぎると読みにくいので、それ以上は文字そのものを小さくする
+      fs = Math.max(10, Math.floor(fs * sx / 0.6));
+      m = measure(fs);
+      sx = Math.min(1, maxW / Math.max(1, m.total));
+    }
+    const pad = padOf(fs);
+    canvas.width = Math.max(8, Math.ceil(m.total * sx) + pad * 2);
+    canvas.height = H;
+    ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';               // 背景は必ず白で塗る（透明のままだと黒く印刷される機種がある）
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#000';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = fontOf(fs);
+    const ref = ctx.measureText('国Ag8');
+    const asc = ref.actualBoundingBoxAscent || fs * 0.8, desc = ref.actualBoundingBoxDescent || fs * 0.15;
+    const y = Math.round((H + asc - desc) / 2);
+    ctx.setTransform(sx, 0, 0, 1, pad, 0);
+    if (id) { ctx.font = fontOf(Math.round(fs * CFG.ID_SCALE)); ctx.fillText(id, 0, y); }
+    if (name) { ctx.font = fontOf(fs); ctx.fillText(name, m.wId + m.gap, y); }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    return { canvas, lengthMm: canvas.width / dpmm + 2 * marginMm, squeezed: sx < 0.999, fontPx: fs };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 印刷
+  // ---------------------------------------------------------------------------
+  function printParameter(tapeID) {
+    // WebAPI に渡す値（tepraprint.js が送っているものと同じ形）
+    return {
+      copies: 1,
+      tapeCut: 2,                 // 1=切らない 2=ラベルごとに切る 3=最後に切る
+      halfCut: 1,                 // 1=ハーフカットなし 2=あり
+      printSpeed: 1,              // 1=高速 2=低速
+      density: { mode: 1, value: 0 },
+      tapeID,                     // 入っているテープに合わせる
+      priorityCutSetting: 1,
+      halfCutSeparate: 1,
+      marginLeftRight: CFG.MARGIN_01MM,
+      displayTapeWidth: 1,        // 1=テープ幅の確認画面を出さない
+      errorMessage: { mode: 2, fileOutput: 0, filePath: '' },
+      displayTransferTape: 1,
+      displayPrintSetting: 1,
+      cutTitle: 0,
+      kanaZen: 0,
+      displayPrintPreview: 1,
+      stretchImage: 1,            // 絵をテープの幅に合わせる
+    };
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  async function waitJob(name, jobid) {
+    const t0 = Date.now();
+    let seen = false;
+    while (Date.now() - t0 < 30000) {
+      await sleep(400);
+      let j;
+      try { j = (await api('GET', '/api/printer/job/progress/' + enc(name) + '?jobid=' + enc(jobid))).json || {}; }
+      catch (e) {
+        if (e.kind === 'connect') throw e;
+        if (seen) return;                 // 終わったジョブは一定時間で問い合わせできなくなる＝完了
+        if (Date.now() - t0 > 6000) return;
+        continue;
+      }
+      seen = true;
+      const err = (j.statusError >>> 0);
+      if (err) throw new LabelError(statusMessage(err));
+      if (j.canceled) throw new LabelError('印刷が中止されました');
+      if (j.jobEnd) return;
+    }
+  }
+
+  async function printLabel(idRaw, nameRaw) {
+    const id = normalizeId(idRaw), name = normalizeName(nameRaw);
+    if (!id && !name) throw new LabelError('患者番号と氏名を入力してください');
+    try {
+      const printer = await findPrinter();
+      const st = await getStatus(printer);
+      if (st.error) throw new LabelError(statusMessage(st.error));
+      const geo = await getGeometry(printer, st.tapeID);
+      const { canvas, lengthMm } = renderLabel(id, name, geo);
+      const base64Str = canvas.toDataURL('image/png').split(',')[1];
+      const r = await api('POST', '/api/printer/print/' + enc(printer), {
+        printFile: { imageFile: { fileName: 'shinsatsuken.png', base64Str } },
+        printParameter: printParameter(st.tapeID),
+      }, 20000);
+      const j = r.json || {};
+      if (j.result !== 1 && j.jobid == null) throw new LabelError('テプラの印刷係が印刷を受け付けませんでした', (r.text || '').slice(0, 300));
+      if (j.jobid != null) await waitJob(printer, j.jobid);
+      return { printer, tapeMm: geo.tapeMm, lengthMm };
+    } catch (e) { throw explain(e); }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 画面（入力・プレビュー）
+  // ---------------------------------------------------------------------------
+  let host = null, shadow = null;
+  function ui() {
+    if (shadow) return shadow;
+    host = document.createElement('div');
+    host.id = 'sanakuri-label-host';
+    host.style.cssText = 'position:fixed;inset:0;z-index:2147483646;pointer-events:none;';
+    shadow = host.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = [
+      ':host{all:initial}',
+      '*{box-sizing:border-box;font-family:"Yu Gothic UI","Meiryo",sans-serif}',
+      '.back{position:fixed;inset:0;background:rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center;pointer-events:auto}',
+      '.panel{background:#fff;color:#222;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,.35);width:min(560px,92vw);padding:20px 22px;font-size:14px}',
+      'h2{margin:0 0 14px;font-size:17px}',
+      'label{display:block;margin:10px 0 4px;font-size:13px;color:#555}',
+      'input{width:100%;padding:8px 10px;font-size:18px;border:1px solid #bbb;border-radius:4px}',
+      'input:focus{outline:2px solid #1565c0;border-color:#1565c0}',
+      '.prev{margin:14px 0 4px;padding:10px;background:#eceff1;border-radius:4px;overflow:hidden;min-height:54px;display:flex;align-items:center}',
+      '.prev canvas{background:#fff;box-shadow:0 0 0 1px #90a4ae;max-width:100%;height:auto}',
+      '.note{font-size:12px;color:#666;min-height:16px}',
+      '.note.warn{color:#c62828}',
+      '.btns{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}',
+      'button{padding:9px 18px;font-size:14px;border-radius:4px;border:1px solid #bbb;background:#fff;color:#222;cursor:pointer}',
+      'button.primary{background:#1565c0;border-color:#1565c0;color:#fff}',
+      'button:disabled{opacity:.5;cursor:default}',
+      'textarea{width:100%;height:320px;font-family:Consolas,monospace;font-size:12px;border:1px solid #bbb;border-radius:4px;padding:8px}',
+      '.toast{position:fixed;right:16px;bottom:16px;padding:10px 16px;border-radius:6px;font-size:14px;color:#fff;box-shadow:0 2px 8px rgba(0,0,0,.3);opacity:0;transition:opacity .2s;pointer-events:none;max-width:420px;white-space:pre-wrap}',
+    ].join('\n');
+    shadow.appendChild(style);
+    (document.body || document.documentElement).appendChild(host);
+    return shadow;
+  }
+
+  function el(tag, props, children) {
+    const e = document.createElement(tag);
+    for (const k of Object.keys(props || {})) { if (k === 'text') e.textContent = props[k]; else if (k === 'cls') e.className = props[k]; else e[k] = props[k]; }
+    for (const c of (children || [])) e.appendChild(c);
+    return e;
+  }
+
+  function toast(msg, isError) {
+    const d = el('div', { cls: 'toast', text: msg });
+    d.style.background = isError ? '#c62828' : '#2e7d32';
+    ui().appendChild(d);
+    requestAnimationFrame(() => { d.style.opacity = '1'; });
+    setTimeout(() => { d.style.opacity = '0'; setTimeout(() => d.remove(), 300); }, isError ? 7000 : 2500);
+  }
+
+  // ページ上で文字を選択してから開いたとき：最初の数字の並びを患者番号、残りを氏名として入れておく
+  function fromSelection() {
+    let t = '';
+    try { t = String(window.getSelection ? window.getSelection() : '').slice(0, 200); } catch (e) { return null; }
+    t = t.replace(/[\r\n\t\u3000]+/g, ' ').trim();
+    if (!t) return null;
+    const m = t.match(/[0-9０-９]+/);
+    const id = m ? normalizeId(m[0]) : '';
+    const rest = (m ? (t.slice(0, m.index) + ' ' + t.slice(m.index + m[0].length)) : t)
+      .replace(/患者番号|患者ID|カルテ番号|診察券番号|氏名|名前/g, ' ').replace(/[:：()（）]/g, ' ').replace(/(様|さん)\s*$/, '');
+    const name = normalizeName(rest);
+    return (id || name) ? { id, name } : null;
+  }
+
+  let dialogOpen = false, dialogKeyHandler = null;
+  function closeDialog(back) {
+    if (back) back.remove();
+    if (dialogKeyHandler) { document.removeEventListener('keydown', dialogKeyHandler, true); dialogKeyHandler = null; }
+    dialogOpen = false;
+  }
+  // 入力画面が開いているあいだのキー操作。フォーカスが外れていても Esc / Enter が効くよう、ページ全体で受ける
+  function bindDialogKeys(panel, onEnter, onEscape, passEnter) {
+    dialogKeyHandler = (e) => {
+      const path = e.composedPath ? e.composedPath() : [];
+      const inside = path.includes(panel);
+      const orphan = (e.target === document.body || e.target === document.documentElement);
+      if (!inside && !orphan) return;     // ページ側の入力欄で打っているキーには手を出さない
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onEscape(); return; }
+      if (e.key === 'Enter' && onEnter) {
+        if (e.isComposing || e.keyCode === 229) { e.stopPropagation(); return; }   // 日本語の変換確定の Enter では印刷しない
+        if (passEnter && path.includes(passEnter)) { e.stopPropagation(); return; } // 「キャンセル」上の Enter はそのまま
+        e.preventDefault(); e.stopPropagation(); onEnter(); return;
+      }
+      if (inside) e.stopPropagation();    // デジカル側のキー操作（F9 など）に伝えない
+    };
+    document.addEventListener('keydown', dialogKeyHandler, true);
+  }
+
+  function openDialog(initial) {
+    if (dialogOpen) return;
+    dialogOpen = true;
+    const init = initial || fromSelection() || {};
+    const idIn = el('input', { type: 'text', inputMode: 'numeric', autocomplete: 'off', value: normalizeId(init.id) });
+    const nameIn = el('input', { type: 'text', autocomplete: 'off', value: normalizeName(init.name) });
+    const prev = el('div', { cls: 'prev' });
+    const note = el('div', { cls: 'note', text: 'テプラの状態を確認しています…' });
+    const cancel = el('button', { type: 'button', text: 'キャンセル' });
+    const ok = el('button', { type: 'button', cls: 'primary', text: '🖨 印刷' });
+    const panel = el('div', { cls: 'panel' }, [
+      el('h2', { text: '診察券ラベル' }),
+      el('label', { text: '患者番号' }), idIn,
+      el('label', { text: '氏名' }), nameIn,
+      prev, note,
+      el('div', { cls: 'btns' }, [cancel, ok]),
+    ]);
+    const back = el('div', { cls: 'back' }, [panel]);
+    ui().appendChild(back);
+
+    let geo = DEFAULT_GEO, ready = '', busy = false;
+    const redraw = () => {
+      const id = normalizeId(idIn.value), name = normalizeName(nameIn.value);
+      prev.textContent = '';
+      if (!id && !name) return;
+      const r = renderLabel(id, name, geo);
+      r.canvas.style.height = Math.round(r.canvas.height * 0.45) + 'px';
+      prev.appendChild(r.canvas);
+      if (ready) { note.className = 'note'; note.textContent = ready + '・長さ 約' + Math.round(r.lengthMm) + 'mm' + (r.squeezed ? '（長いので横に詰めています）' : ''); }
+    };
+    const showProblem = (e) => { const x = explain(e); note.className = 'note warn'; note.textContent = x.message + (x.detail ? '\n' + x.detail : ''); };
+
+    (async () => {
+      try {
+        const printer = await findPrinter();
+        const st = await getStatus(printer);
+        if (!dialogOpen) return;
+        if (st.error) { ready = ''; showProblem(new LabelError(statusMessage(st.error))); return; }
+        geo = await getGeometry(printer, st.tapeID);
+        ready = 'テプラ接続OK（' + geo.tapeMm + 'mmテープ）';
+        redraw();
+        if (!prev.firstChild) { note.className = 'note'; note.textContent = ready; }
+      } catch (e) { if (dialogOpen) showProblem(e); }
+    })();
+
+    const submit = async () => {
+      if (busy) return;
+      busy = true; ok.disabled = true; ok.textContent = '印刷中…';
+      try {
+        const r = await printLabel(idIn.value, nameIn.value);
+        closeDialog(back);
+        toast('診察券ラベルを印刷しました（' + r.tapeMm + 'mm・約' + Math.round(r.lengthMm) + 'mm）');
+      } catch (e) {
+        showProblem(e);
+        busy = false; ok.disabled = false; ok.textContent = '🖨 印刷';
+        ok.focus();
+      }
+    };
+    idIn.addEventListener('input', redraw);
+    nameIn.addEventListener('input', redraw);
+    ok.addEventListener('click', submit);
+    cancel.addEventListener('click', () => closeDialog(back));
+    back.addEventListener('mousedown', (e) => { if (e.target === back) closeDialog(back); });
+    bindDialogKeys(panel, submit, () => closeDialog(back), cancel);
+    redraw();
+    setTimeout(() => { (idIn.value ? (nameIn.value ? ok : nameIn) : idIn).focus(); }, 30);
+  }
+
+  // 診断：うまく出ないときに、状態をまとめて表示する（そのままコピーして送れる）
+  async function openDiagnosis() {
+    if (dialogOpen) return;
+    dialogOpen = true;
+    const ta = el('textarea', { readOnly: true, value: '調べています…' });
+    const copy = el('button', { type: 'button', text: 'コピー' });
+    const close = el('button', { type: 'button', cls: 'primary', text: '閉じる' });
+    const diagPanel = el('div', { cls: 'panel' }, [el('h2', { text: '診察券ラベル：接続の診断' }), ta, el('div', { cls: 'btns' }, [copy, close])]);
+    const back = el('div', { cls: 'back' }, [diagPanel]);
+    ui().appendChild(back);
+    bindDialogKeys(diagPanel, null, () => closeDialog(back), null);
+    close.addEventListener('click', () => closeDialog(back));
+    copy.addEventListener('click', () => { ta.select(); try { navigator.clipboard.writeText(ta.value); } catch (e) { document.execCommand('copy'); } copy.textContent = 'コピーしました'; });
+    const out = { script: VERSION, page: location.host, time: new Date().toISOString() };
+    const tryGet = async (label, method, path, body) => {
+      try { const r = await api(method, path, body); out[label] = r.json != null ? r.json : r.text; }
+      catch (e) { out[label] = { error: e.kind || String(e), status: e.status, body: (e.text || '').slice(0, 200) }; }
+    };
+    await tryGet('version', 'GET', '/api/printer/version');
+    out.apiBase = apiBase;
+    await tryGet('printers', 'GET', '/api/printer');
+    let names = [];
+    try { names = await listPrinters(); } catch (e) { /* 上で記録済み */ }
+    for (const n of names) {
+      await tryGet('online ' + n, 'GET', '/api/printer/onlinestatus/' + enc(n));
+      await tryGet('status ' + n, 'GET', '/api/printer/lwstatus/' + enc(n));
+      await tryGet('info ' + n, 'GET', '/api/printer/info/' + enc(n));
+      const st = out['status ' + n];
+      if (st && st.tapeID) await tryGet('margin ' + n, 'POST', '/api/printer/getmargin/' + enc(n), { tapeID: st.tapeID, templateFile: null });
+    }
+    ta.value = JSON.stringify(out, null, 2);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 入口：Tampermonkey のメニューとキー
+  // ---------------------------------------------------------------------------
+  try {
+    GM_registerMenuCommand('🖨 診察券ラベルを印刷…', () => openDialog());
+    GM_registerMenuCommand('診察券ラベル：接続の診断', () => openDiagnosis());
+  } catch (e) { /* メニューが使えない環境でもキーで開ける */ }
+
+  document.addEventListener('keydown', (e) => {
+    const h = CFG.HOTKEY;
+    if (e.code !== h.code || !!e.altKey !== !!h.alt || !!e.shiftKey !== !!h.shift || e.ctrlKey || e.metaKey) return;
+    e.preventDefault(); e.stopPropagation();
+    openDialog();
+  }, true);
+
+  // ほかのスクリプトやテストから呼べるようにしておく
+  window.__sanakuriLabel = { version: VERSION, openDialog, openDiagnosis, printLabel, renderLabel, fromSelection };
+})();
