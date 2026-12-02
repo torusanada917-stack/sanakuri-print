@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         さなくり 診察券ラベル印刷
 // @namespace    sanakuri
-// @version      0.5
+// @version      0.6
 // @description  患者番号と氏名のラベルを、テプラ（SR5900P）からそのまま印刷する。受付患者一覧で前回受付日が「初」の行に 🖨 ボタンを出す（Alt+Shift+L で手入力の画面）。テプラ クリエイターの「WebAPI用通信モジュール」を使う
 // @match        https://digikar.jp/*
 // @homepageURL  https://github.com/torusanada917-stack/sanakuri-print
@@ -24,8 +24,13 @@
     API_BASES: ['http://127.0.0.1:29108', 'http://localhost:29108'],
     PRINTER_HINT: 'SR5900P',       // 使うテプラの機種名（プリンター名に含まれる文字）
     MARGIN_01MM: 30,               // ラベル左右の余白（0.1mm単位。30 = 3mm）
-    MAX_LABEL_MM: 70,              // ラベル全長の上限（診察券の幅 約86mm に収める）。長い名前は横に詰める
-    TEXT_HEIGHT_RATIO: 0.78,       // 印刷できる高さに対する文字の大きさ
+    MAX_LABEL_MM: 76,              // ラベル全長の上限（実寸mm。診察券の幅は約86mm）。長い名前は横に詰める
+    TEXT_MM: 7.0,                  // 文字の大きさの上限（実寸mm）。下の「白い線」を避けるため、12mmテープで約6.8mm、9mmテープで約5.4mmになる
+    // 印刷ヘッドの刷れない点（テープに沿って出る白い線）の位置。テープの幅の中心から下へ何mmか。
+    // 2026-12 に 9mm と 12mm の印刷物の写真から測った値（どちらも 2.22mm）。文字はこの線にかからない側へ寄せる。
+    // ヘッドが直ったら null にすると、文字はテープの中央に戻る
+    DEAD_OFFSET_MM: 2.22,
+    DEAD_CLEAR_MM: 0.35,           // 線の中心から文字をこれだけ離す（mm）
     ID_SCALE: 1.0,                 // 患者番号の文字の大きさ（氏名に対する比）
     GAP_EM: 0.5,                   // 患者番号と氏名のあいだ（文字の大きさに対する比）
     FONT_FAMILY: '"BIZ UDGothic","BIZ UDゴシック","Yu Gothic","游ゴシック","Meiryo","メイリオ","Noto Sans CJK JP",sans-serif',
@@ -39,7 +44,7 @@
   };
   // =====================================
 
-  const VERSION = '0.5';
+  const VERSION = '0.6';
   if (window.__sanakuriLabelVersion) return;
   window.__sanakuriLabelVersion = VERSION;
 
@@ -179,7 +184,7 @@
     return cache.info[name];
   }
 
-  // 印刷できる高さ（点の数）を求める。絵をこの高さぴったりで作ると、印刷時に拡大縮小がかからない
+  // テープの幅と、上下の刷れない余白を除いた幅（mm）を求める
   async function getGeometry(name, tapeID) {
     const info = await getInfo(name);
     const t = info.tapes[tapeID];
@@ -221,29 +226,73 @@
     ctx.putImageData(img, 0, 0);
   }
 
+  // 絵の高さ（点の数。4の倍数。9mm=108、12mm=144）。
+  // 実測では、この絵は印刷のときテープの幅いっぱいに引き伸ばされる（stretchImage）。
+  // つまり絵の1点は 360dpi の1点ではなく「テープ幅 ÷ 絵の高さ」（9mm・12mm とも 約0.083mm）になる。
+  // 以下、mm と点の換算はすべてこの実寸で行う
+  function heightOf(geo) { return Math.max(24, Math.round(geo.printableMm * geo.dpi / 25.4 / 4) * 4); }
+
+  // 文字を置いてよい縦の範囲（絵の行）。上下の刷れない余白と、ヘッドの白い線を避ける
+  function safeZone(geo, H) {
+    const pxPerMm = H / geo.tapeMm;
+    const edge = Math.min(Math.floor(H / 4), Math.ceil((geo.tapeMm - geo.printableMm) / 2 * pxPerMm) + 1);
+    const full = { top: edge, bottom: H - edge, line: null };
+    if (CFG.DEAD_OFFSET_MM == null) return full;
+    const line = H / 2 + CFG.DEAD_OFFSET_MM * pxPerMm;      // 白い線の中心（絵の行）。9mm=80.6、12mm=98.6
+    const clear = CFG.DEAD_CLEAR_MM * pxPerMm;
+    if (line + clear <= full.top || line - clear >= full.bottom) return full;   // 線が印刷範囲の外
+    const above = { top: full.top, bottom: Math.max(full.top, Math.floor(line - clear)) };
+    const below = { top: Math.min(full.bottom, Math.ceil(line + clear)), bottom: full.bottom };
+    const z = (above.bottom - above.top) >= (below.bottom - below.top) ? above : below;   // 広いほうを使う
+    return { top: z.top, bottom: z.bottom, line };
+  }
+
+  // 文字の上下の端を測る見本（上下にいちばん出る漢字・かな・かっこ・英小文字）。どのラベルも同じ大きさ・同じ高さにそろえるため
+  const INK_SAMPLE = '国徹さぴ8（g';
+
   function renderLabel(id, name, geo) {
-    const dpmm = geo.dpi / 25.4;
-    const H = Math.max(24, Math.round(geo.printableMm * dpmm / 4) * 4);   // 印刷できる点の数（4の倍数。9mm=108、12mm=144）
-    let fs = Math.max(10, Math.round(H * CFG.TEXT_HEIGHT_RATIO));
+    const H = heightOf(geo);
+    const pxPerMm = H / geo.tapeMm;
+    const zone = safeZone(geo, H), zoneH = zone.bottom - zone.top;
     const marginMm = CFG.MARGIN_01MM / 10;
     const padOf = (size) => Math.max(2, Math.round(size * 0.06));   // 文字の左右に少しだけ空ける
-    const maxW = Math.max(40, Math.floor((CFG.MAX_LABEL_MM - 2 * marginMm) * dpmm) - 2 * padOf(fs));
 
     const canvas = document.createElement('canvas');
     let ctx = canvas.getContext('2d');
     const fontOf = (size) => CFG.FONT_WEIGHT + ' ' + size + 'px ' + CFG.FONT_FAMILY;
+    const idSize = (size) => Math.max(1, Math.round(size * CFG.ID_SCALE));
+    // 文字の上下の端（基準線から上へ asc、下へ desc）。見本に加えて、実際に刷る文字も測る（かっこや英小文字は少し上下に出る）
+    const inkOf = (size) => {
+      let asc = 0, desc = 0;
+      const add = (font, text) => {
+        ctx.font = font; const t = ctx.measureText(text);
+        const a = t.actualBoundingBoxAscent, d = t.actualBoundingBoxDescent;
+        if (isFinite(a) && isFinite(d) && a > 0) { asc = Math.max(asc, Math.ceil(a)); desc = Math.max(desc, Math.ceil(d)); }
+      };
+      add(fontOf(size), INK_SAMPLE + name);
+      if (id) add(fontOf(idSize(size)), id);
+      if (!asc) { asc = Math.ceil(size * 0.88); desc = Math.ceil(size * 0.12); }
+      return { asc, desc: Math.max(0, desc) };
+    };
     const measure = (size) => {
-      ctx.font = fontOf(Math.round(size * CFG.ID_SCALE)); const wId = id ? ctx.measureText(id).width : 0;
+      ctx.font = fontOf(idSize(size)); const wId = id ? ctx.measureText(id).width : 0;
       ctx.font = fontOf(size); const wName = name ? ctx.measureText(name).width : 0;
       const gap = (id && name) ? size * CFG.GAP_EM : 0;
       return { wId, wName, gap, total: wId + gap + wName };
     };
+
+    // 文字の大きさ：上限（TEXT_MM）から始めて、置いてよい縦の範囲に収まるまで小さくする
+    let fs = Math.max(10, Math.round(CFG.TEXT_MM * pxPerMm));
+    let ink = inkOf(fs);
+    while (fs > 10 && ink.asc + ink.desc > zoneH) { fs--; ink = inkOf(fs); }
+
+    const maxWOf = (size) => Math.max(40, Math.floor((CFG.MAX_LABEL_MM - 2 * marginMm) * pxPerMm) - 2 * padOf(size));
     let m = measure(fs);
-    let sx = Math.min(1, maxW / Math.max(1, m.total));
+    let sx = Math.min(1, maxWOf(fs) / Math.max(1, m.total));
     if (sx < 0.6) {                       // 横に詰めすぎると読みにくいので、それ以上は文字そのものを小さくする
       fs = Math.max(10, Math.floor(fs * sx / 0.6));
-      m = measure(fs);
-      sx = Math.min(1, maxW / Math.max(1, m.total));
+      m = measure(fs); ink = inkOf(fs);
+      sx = Math.min(1, maxWOf(fs) / Math.max(1, m.total));
     }
     const pad = padOf(fs);
     canvas.width = Math.max(8, Math.ceil(m.total * sx) + pad * 2);
@@ -253,38 +302,40 @@
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.fillStyle = '#000';
     ctx.textBaseline = 'alphabetic';
-    ctx.font = fontOf(fs);
-    const ref = ctx.measureText('国Ag8');
-    const asc = ref.actualBoundingBoxAscent || fs * 0.8, desc = ref.actualBoundingBoxDescent || fs * 0.15;
-    const y = Math.round((H + asc - desc) / 2);
+    // 縦の位置：置いてよい範囲の中央に、文字の上下の端をそろえる
+    const y = zone.top + Math.max(0, Math.floor((zoneH - (ink.asc + ink.desc)) / 2)) + ink.asc;
     ctx.setTransform(sx, 0, 0, 1, pad, 0);
-    if (id) { ctx.font = fontOf(Math.round(fs * CFG.ID_SCALE)); ctx.fillText(id, 0, y); }
+    if (id) { ctx.font = fontOf(idSize(fs)); ctx.fillText(id, 0, y); }
     if (name) { ctx.font = fontOf(fs); ctx.fillText(name, m.wId + m.gap, y); }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     binarize(ctx, canvas.width, canvas.height);
-    return { canvas, lengthMm: canvas.width / dpmm + 2 * marginMm, squeezed: sx < 0.999, fontPx: fs };
+    return {
+      canvas, lengthMm: canvas.width / pxPerMm + 2 * marginMm, squeezed: sx < 0.999,
+      fontPx: fs, textMm: Math.round(fs / pxPerMm * 10) / 10, zone,
+    };
   }
 
-  // 白い線の位置を測るための絵：印刷できる高さいっぱいの黒い帯と、テープの幅の表示
+  // 白い線の位置を測るための絵：テープの幅いっぱいの黒い帯と、テープの幅の表示
   function renderCalibration(geo) {
-    const dpmm = geo.dpi / 25.4;
-    const H = Math.max(24, Math.round(geo.printableMm * dpmm / 4) * 4);
-    const blockW = Math.round(20 * dpmm), gap = Math.round(2 * dpmm);
+    const H = heightOf(geo);
+    const pxPerMm = H / geo.tapeMm;
+    const blockW = Math.round(20 * pxPerMm), gap = Math.round(2 * pxPerMm);
     const canvas = document.createElement('canvas');
     let ctx = canvas.getContext('2d');
-    const fs = Math.max(14, Math.round(Math.min(H * 0.42, 3.2 * dpmm)));
+    const fs = Math.max(14, Math.round(Math.min(H * 0.42, 3.8 * pxPerMm)));
     const font = 'bold ' + fs + 'px ' + CFG.FONT_FAMILY;
     const label = geo.tapeMm + 'mm 上';
     ctx.font = font;
     const tw = Math.ceil(ctx.measureText(label).width);
+    const top = safeZone(geo, H).top;
     canvas.width = blockW + gap + tw + 4; canvas.height = H;
     ctx = canvas.getContext('2d');
     ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, H);
-    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, blockW, H);              // 黒い帯（上端〜下端＝印刷できる範囲）
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, blockW, H);              // 黒い帯（上端〜下端）
     ctx.font = font; ctx.textBaseline = 'top';
-    ctx.fillText(label, blockW + gap, 2);                              // 文字は上の端に寄せる（どちらが上かの目印）
+    ctx.fillText(label, blockW + gap, top);                            // 文字は上の端に寄せる（どちらが上かの目印）
     binarize(ctx, canvas.width, H);
-    return { canvas, lengthMm: canvas.width / dpmm + 2 * CFG.MARGIN_01MM / 10 };
+    return { canvas, lengthMm: canvas.width / pxPerMm + 2 * CFG.MARGIN_01MM / 10 };
   }
 
   // ---------------------------------------------------------------------------
@@ -309,7 +360,7 @@
       cutTitle: 0,
       kanaZen: 0,
       displayPrintPreview: 1,
-      stretchImage: 1,            // 絵をテープの幅に合わせる
+      stretchImage: 1,            // 絵をテープの幅に合わせる（実測：テープの幅いっぱいに引き伸ばされる）
     };
   }
 
@@ -564,7 +615,10 @@
         await tryGet('margin ' + n, 'POST', '/api/printer/getmargin/' + enc(n), { tapeID: st.tapeID, templateFile: null });
         try {
           const geo = await getGeometry(n, st.tapeID), r = renderLabel('12345', 'テスト', geo);
-          out['label ' + n] = { tapeMm: geo.tapeMm, printableMm: geo.printableMm, dpi: geo.dpi, imagePx: r.canvas.width + 'x' + r.canvas.height, fontPx: r.fontPx };
+          out['label ' + n] = {
+            tapeMm: geo.tapeMm, printableMm: geo.printableMm, dpi: geo.dpi, imagePx: r.canvas.width + 'x' + r.canvas.height,
+            fontPx: r.fontPx, textMm: r.textMm, textRows: r.zone.top + '-' + r.zone.bottom, deadRow: r.zone.line == null ? null : Math.round(r.zone.line * 10) / 10,
+          };
         } catch (e) { out['label ' + n] = { error: String((e && e.message) || e) }; }
       }
     }
