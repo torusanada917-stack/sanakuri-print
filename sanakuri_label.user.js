@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         さなくり 診察券ラベル印刷
 // @namespace    sanakuri
-// @version      0.2
-// @description  患者番号と氏名のラベルを、テプラ（SR5900P）からそのまま印刷する。テプラ クリエイターの「WebAPI用通信モジュール」を使う（Alt+Shift+L で入力画面）
+// @version      0.3
+// @description  患者番号と氏名のラベルを、テプラ（SR5900P）からそのまま印刷する。受付患者一覧で前回受付日が「初」の行に 🖨 ボタンを出す（Alt+Shift+L で手入力の画面）。テプラ クリエイターの「WebAPI用通信モジュール」を使う
 // @match        https://digikar.jp/*
 // @homepageURL  https://github.com/torusanada917-stack/sanakuri-print
 // @updateURL    https://raw.githubusercontent.com/torusanada917-stack/sanakuri-print/label-print/sanakuri_label.user.js
@@ -32,10 +32,14 @@
     FONT_WEIGHT: 'bold',
     THRESHOLD: 128,                // 白黒に分ける境目（0〜255）。大きくすると文字が太く、小さくすると細くなる
     HOTKEY: { alt: true, shift: true, code: 'KeyL' },   // 入力画面を開くキー
+    // 受付患者一覧：どの列を見るか（見出しの文字で探す）と、ボタンを出す目印
+    RECEPTION_PATH: /^\/reception(\/|$)/,
+    COL_NO: '患者番号', COL_NAME: '患者氏名', COL_PREV: '前回受付日',
+    FIRST_MARK: '初',
   };
   // =====================================
 
-  const VERSION = '0.2';
+  const VERSION = '0.3';
   if (window.__sanakuriLabelVersion) return;
   window.__sanakuriLabelVersion = VERSION;
 
@@ -530,6 +534,95 @@
   }
 
   // ---------------------------------------------------------------------------
+  // 受付患者一覧：前回受付日が「初」の行に 🖨 ボタンを出す
+  // ---------------------------------------------------------------------------
+  const BTN_CLASS = 'sanakuri-label-btn';
+  const onReception = () => CFG.RECEPTION_PATH.test(location.pathname);
+  const compact = (s) => String(s || '').replace(/[\s　]+/g, '');
+  // セルに直接書かれている文字だけを読む（こちらで足したボタンの文字は数えない）
+  function ownText(td) {
+    let t = '';
+    for (const n of td.childNodes) { if (n.nodeType === 3) t += n.textContent; }
+    return t.trim();
+  }
+
+  // 受付患者一覧の表と、見る列の位置を探す（見出しの文字で探すので、列の並びが変わっても追従する）
+  function findReceptionTable() {
+    for (const table of document.querySelectorAll('table')) {
+      const head = table.tHead && table.tHead.rows[0];
+      if (!head) continue;
+      const idx = {};
+      for (let i = 0; i < head.cells.length; i++) {
+        const tx = compact(head.cells[i].textContent);
+        if (tx === CFG.COL_NO) idx.no = i; else if (tx === CFG.COL_NAME) idx.name = i; else if (tx === CFG.COL_PREV) idx.prev = i;
+      }
+      if (idx.no != null && idx.name != null && idx.prev != null) return { table, idx };
+    }
+    return null;
+  }
+
+  // その行の患者番号と氏名（漢字）を読む。押した瞬間の表示から読むので、行の中身が入れ替わっていても正しい人になる
+  function readRow(row, idx) {
+    const noCell = row.cells[idx.no], nameCell = row.cells[idx.name];
+    const id = normalizeId(noCell ? (ownText(noCell) || noCell.textContent) : '');
+    let name = '';
+    if (nameCell) {
+      const parts = Array.from(nameCell.querySelectorAll('span')).filter((sp) => !sp.querySelector('span')).map((sp) => normalizeName(sp.textContent)).filter(Boolean);
+      name = parts.length ? parts[parts.length - 1] : normalizeName(nameCell.textContent);   // カナ・漢字の順に並ぶので、最後が漢字の氏名
+    }
+    return { id, name };
+  }
+
+  function makeRowButton() {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = BTN_CLASS;
+    b.textContent = '🖨';
+    b.title = '診察券ラベルを印刷';
+    b.style.cssText = 'margin-left:8px;padding:0 7px;height:26px;line-height:24px;font-size:15px;vertical-align:middle;' +
+      'border:1px solid #1565c0;border-radius:4px;background:#1565c0;color:#fff;cursor:pointer;position:relative;z-index:1;';
+    const stop = (e) => { e.stopPropagation(); };   // 行そのものを押した扱い（カルテを開くなど）にしない
+    for (const ev of ['mousedown', 'mouseup', 'pointerdown', 'pointerup', 'dblclick']) b.addEventListener(ev, stop);
+    b.addEventListener('click', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const row = b.closest('tr'), found = findReceptionTable();
+      if (!row || !found) return;
+      const p = readRow(row, found.idx);
+      if (!p.id) { toast('この行にはまだ患者番号がありません。患者登録のあとで押してください', true); return; }
+      openDialog(p);
+    });
+    return b;
+  }
+
+  function scanReception() {
+    if (!onReception()) return 0;
+    const found = findReceptionTable();
+    if (!found) return 0;
+    let n = 0;
+    for (const body of found.table.tBodies) {
+      for (const row of body.rows) {
+        const td = row.cells[found.idx.prev];
+        if (!td) continue;
+        const first = ownText(td) === CFG.FIRST_MARK;
+        const btn = td.querySelector('button.' + BTN_CLASS);
+        if (first && !btn) td.appendChild(makeRowButton());
+        else if (!first && btn) btn.remove();
+        if (first) n++;
+      }
+    }
+    return n;
+  }
+
+  // 一覧が書き換わったときだけ、少し待ってからまとめて見直す（受付以外の画面では何もしない）
+  let scanTimer = null;
+  function scheduleScan() {
+    if (scanTimer || !onReception()) return;
+    scanTimer = setTimeout(() => { scanTimer = null; try { scanReception(); } catch (e) { /* 画面の作りが変わってもデジカルの邪魔はしない */ } }, 200);
+  }
+  new MutationObserver(scheduleScan).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+  scheduleScan();
+
+  // ---------------------------------------------------------------------------
   // 入口：Tampermonkey のメニューとキー
   // ---------------------------------------------------------------------------
   try {
@@ -545,5 +638,5 @@
   }, true);
 
   // ほかのスクリプトやテストから呼べるようにしておく
-  window.__sanakuriLabel = { version: VERSION, openDialog, openDiagnosis, printLabel, renderLabel, fromSelection };
+  window.__sanakuriLabel = { version: VERSION, openDialog, openDiagnosis, printLabel, renderLabel, fromSelection, scanReception };
 })();

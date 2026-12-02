@@ -36,8 +36,9 @@
 
 - **各PCに必要なもの**：[テプラ クリエイター](https://www.kingjim.co.jp/sp/tepra_creator/)のセットアップで、プリンタドライバ（SR5900P・有線LAN）と **「WebAPI用通信モジュール」** を入れる
 - **テプラ本体**：有線LAN、固定IP `192.168.110.52`（マスク `255.255.255.0`、ゲートウェイ `192.168.110.1`）。2台目以降のPCはドライバのインストールで「LAN設定をしない」→ 見つからなければ「IP指定で再検索」に `192.168.110.52`
-- **スクリプトの導入**：`https://raw.githubusercontent.com/torusanada917-stack/sanakuri-print/main/sanakuri_label.user.js` を開いて「インストール」→ デジカルで F5
-- **使い方**：デジカルの画面で **Alt+Shift+L**（または Tampermonkey のメニュー「🖨 診察券ラベルを印刷…」）→ 患者番号と氏名を確認 → Enter。
+- **スクリプトの導入**：`https://raw.githubusercontent.com/torusanada917-stack/sanakuri-print/label-print/sanakuri_label.user.js` を開いて「インストール」→ デジカルで F5（試験中は `label-print` ブランチ。本採用で `main` に移す）
+- **使い方**：デジカルの **受付患者一覧** で、前回受付日が「初」の行に出る **🖨** を押す → 患者番号と氏名（漢字）が入った確認画面 → Enter で印刷。
+  「初」以外の人（再発行など）は **Alt+Shift+L**（または Tampermonkey のメニュー「🖨 診察券ラベルを印刷…」）で手入力の画面を開く。
   画面上で「15234 真田 徹」のように文字を選択してから開くと、番号と氏名が入った状態で開きます
 - **テープ**：入っているテープの幅（4〜36mm）に自動で合わせます。長い名前は全長 70mm に収まるよう横に詰めます
 - **うまく出ないとき**：Tampermonkey のメニュー「診察券ラベル：接続の診断」→「コピー」した内容を Claude に渡す
